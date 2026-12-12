@@ -25,7 +25,7 @@ from export.export_galaxy_json import (  # noqa: E402
     build_galaxy_payload,
     write_galaxy_export_files,
 )
-from cron.supabase_retry import supabase_execute_with_retry  # noqa: E402
+from cron.supabase_retry import fetch_by_id, supabase_execute_with_retry  # noqa: E402
 from feature_engineering.genre_encoding import DEFAULT_GENRE_WEIGHT_RATIO  # noqa: E402
 
 _DEFAULT_OUT_DIR = _REPO_ROOT / "frontend" / "public" / "data"
@@ -108,31 +108,20 @@ def _fetch_movies_shard(
     from supabase import create_client  # noqa: WPS433
 
     supabase = create_client(url, key)
-    out: list[dict[str, Any]] = []
-    pos = row_start
     t0 = time.perf_counter()
-    while pos < row_end_exclusive:
-        end = min(pos + page_size - 1, row_end_exclusive - 1)
-        want = end - pos + 1
-        res = supabase_execute_with_retry(
-            lambda pos=pos, end=end: (
-                supabase.table("movies")
-                .select(select_str)
-                .order("id", desc=False)
-                .range(pos, end)
-                .execute()
-            ),
-            label=f"shard {shard_idx} range [{pos},{end}]",
+    # Locate each shard once using only the indexed ID. Fetch wide rows by cursor.
+    after = None
+    if row_start:
+        boundary = supabase_execute_with_retry(
+            lambda: supabase.table("movies").select("id").order("id").range(row_start - 1, row_start - 1).execute(),
+            label=f"shard {shard_idx} boundary",
             log_prefix="P18.4 export",
         )
-        batch = res.data or []
-        if not batch:
-            break
-        out.extend(batch)
-        n = len(batch)
-        pos += n
-        if n < want:
-            break
+        after = int(boundary.data[0]["id"])
+    out = fetch_by_id(
+        supabase, "movies", columns=select_str, page_size=page_size,
+        after=after, count=row_end_exclusive - row_start,
+    )
     elapsed = time.perf_counter() - t0
     print(
         f"[P18.4 export] shard {shard_idx} rows [{row_start}, {row_end_exclusive}) "

@@ -58,6 +58,50 @@ def _write_monthly_cache(root: Path, rows: pd.DataFrame) -> None:
     np.save(root / "language_vectors.npy", languages)
 
 
+class TestReleaseReads(unittest.TestCase):
+    def test_cursor_retries_same_page_and_reads_past_server_cap(self) -> None:
+        from postgrest.exceptions import APIError
+
+        for release in (monthly_refit, nightly_vote_refresh):
+            client = Mock()
+            table = client.table.return_value
+            query = table.select.return_value
+            query.order.return_value = query.limit.return_value = query.gt.return_value = query
+            query.execute.side_effect = [
+                SimpleNamespace(data=[{"id": 2}, {"id": 17}]),
+                APIError({"message": "statement timeout", "code": "57014"}),
+                SimpleNamespace(data=[{"id": 90}]),
+                SimpleNamespace(data=[]),
+            ]
+            with patch("cron.supabase_retry.time.sleep") as sleep:
+                rows = release._fetch_all_movie_rows(client, page_size=3)
+            self.assertEqual([r["id"] for r in rows], [2, 17, 90])
+            self.assertEqual([c.args for c in query.gt.call_args_list], [("id", 17), ("id", 17), ("id", 90)])
+            query.range.assert_not_called()
+            sleep.assert_called_once()
+
+    def test_failed_monthly_read_leaves_active_threshold_untouched(self) -> None:
+        rows = _fixture_rows()
+        client = Mock()
+        client.table.return_value.select.return_value.eq.return_value.execute.return_value.data = [{"version": "old"}]
+        fake = SimpleNamespace(create_client=Mock(return_value=client))
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            _write_monthly_cache(cache, rows)
+            with (
+                patch.dict(os.environ, {"SUPABASE_URL": "https://fixture.supabase.co", "SUPABASE_SERVICE_ROLE_KEY": "fixture"}),
+                patch.dict(sys.modules, {"supabase": fake}),
+                patch.object(monthly_refit, "load_raw_csv", return_value=rows),
+                patch.object(monthly_refit, "run_cleaning_pipeline_before_vote_threshold", return_value=(rows, [], None)),
+                patch.object(monthly_refit, "_compute_final_membership", return_value=({2020: 42}, rows, SimpleNamespace(name="fixture"))),
+                patch.object(monthly_refit, "_fetch_all_movie_rows", side_effect=TimeoutError("statement timeout")),
+                self.assertRaisesRegex(TimeoutError, "statement timeout"),
+            ):
+                monthly_refit.main(["--input-csv", str(cache / "cleaned.csv"), "--cache-dir", tmp])
+        client.table.return_value.update.assert_not_called()
+        client.table.return_value.upsert.assert_not_called()
+
+
 class TestCronFixtureDryRuns(unittest.TestCase):
     def test_monthly_dry_run_uses_final_membership_without_umap_or_supabase(self) -> None:
         rows = _fixture_rows()

@@ -23,7 +23,7 @@ _REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from cron.supabase_retry import supabase_execute_with_retry  # noqa: E402
+from cron.supabase_retry import fetch_by_id  # noqa: E402
 from export.export_galaxy_json import decimal_year_with_jitter  # noqa: E402
 from feature_engineering.dim_drift_detector import DimDriftError, assert_no_dim_drift  # noqa: E402
 from feature_engineering.genre_encoding import (  # noqa: E402
@@ -135,48 +135,13 @@ def _parse_thresholds_json(row: dict[str, Any]) -> dict[int, float]:
 
 
 def _fetch_all_movie_rows(supabase: Any, *, page_size: int) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    start = 0
-    while True:
-        end = start + page_size - 1
-        res = supabase_execute_with_retry(
-            lambda start=start, end=end: (
-                supabase.table("movies").select("*").order("id", desc=False).range(start, end).execute()
-            ),
-            label=f"movies page [{start},{end}]",
-            log_prefix="P18.4 nightly",
-        )
-        batch = res.data or []
-        if not batch:
-            break
-        out.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
+    out = fetch_by_id(supabase, "movies", page_size=page_size)
     print(f"[P18.4 nightly] loaded movies n={len(out):,}", flush=True)
     return out
 
 
 def _fetch_pending_ids(supabase: Any, *, page_size: int) -> set[int]:
-    ids: set[int] = set()
-    start = 0
-    while True:
-        end = start + page_size - 1
-        res = supabase_execute_with_retry(
-            lambda start=start, end=end: (
-                supabase.table("movies_pending").select("id").order("id", desc=False).range(start, end).execute()
-            ),
-            label=f"movies_pending page [{start},{end}]",
-            log_prefix="P18.4 nightly",
-        )
-        batch = res.data or []
-        if not batch:
-            break
-        for row in batch:
-            ids.add(int(row["id"]))
-        if len(batch) < page_size:
-            break
-        start += page_size
+    ids = {int(r["id"]) for r in fetch_by_id(supabase, "movies_pending", columns="id", page_size=page_size)}
     print(f"[P18.4 nightly] pending ids n={len(ids):,}", flush=True)
     return ids
 

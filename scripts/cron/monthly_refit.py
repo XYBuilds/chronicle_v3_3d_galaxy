@@ -28,6 +28,7 @@ _REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from cron.supabase_retry import fetch_by_id  # noqa: E402
 from export.export_galaxy_json import decimal_year_with_jitter  # noqa: E402
 from feature_engineering.dim_drift_detector import (  # noqa: E402
     DimDriftError,
@@ -328,60 +329,22 @@ def _deactivate_all_thresholds(supabase: Any) -> None:
 
 
 def _fetch_all_movie_rows(supabase: Any, *, page_size: int) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    start = 0
-    while True:
-        end = start + page_size - 1
-        res = supabase.table("movies").select("*").order("id", desc=False).range(start, end).execute()
-        batch = res.data or []
-        if not batch:
-            break
-        out.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
+    out = fetch_by_id(supabase, "movies", page_size=page_size)
     print(f"[P18.5 monthly] loaded movies n={len(out):,}", flush=True)
     return out
 
 
 def _fetch_all_pending_rows(supabase: Any, *, page_size: int) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    start = 0
-    while True:
-        end = start + page_size - 1
-        res = supabase.table("movies_pending").select("*").order("id", desc=False).range(start, end).execute()
-        batch = res.data or []
-        if not batch:
-            break
-        out.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
+    out = fetch_by_id(supabase, "movies_pending", page_size=page_size)
     print(f"[P18.5 monthly] loaded movies_pending n={len(out):,}", flush=True)
     return out
 
 
 def _fetch_galaxy_v1_reference_dict(supabase: Any, *, page_size: int) -> dict[int, tuple[float, float]]:
-    ref_xy_by_id: dict[int, tuple[float, float]] = {}
-    start = 0
-    while True:
-        end = start + page_size - 1
-        res = (
-            supabase.table("galaxy_v1_reference")
-            .select("movie_id,x_v1,y_v1")
-            .order("movie_id", desc=False)
-            .range(start, end)
-            .execute()
-        )
-        batch = res.data or []
-        if not batch:
-            break
-        for row in batch:
-            mid = int(row["movie_id"])
-            ref_xy_by_id[mid] = (float(row["x_v1"]), float(row["y_v1"]))
-        if len(batch) < page_size:
-            break
-        start += page_size
+    rows = fetch_by_id(
+        supabase, "galaxy_v1_reference", page_size=page_size, columns="movie_id,x_v1,y_v1", key="movie_id"
+    )
+    ref_xy_by_id = {int(r["movie_id"]): (float(r["x_v1"]), float(r["y_v1"])) for r in rows}
     print(f"[P18.5 monthly] galaxy_v1_reference rows={len(ref_xy_by_id):,}", flush=True)
     return ref_xy_by_id
 
@@ -631,21 +594,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             ver_label = f"p18_monthly_{utc_now.strftime('%Y%m%d')}_{run_num}"
 
-        thr_row = {
-            "version": ver_label,
-            "quantile": float(QUANTILE),
-            "alpha": float(ALPHA),
-            "rolling_window": int(ROLLING_WINDOW),
-            "abs_min": float(ABS_MIN),
-            "thresholds_json": thr_map,
-            "is_active": True,
-            "computed_at": utc_now.isoformat(),
-        }
-        _deactivate_all_thresholds(supabase)
-        # PK is ``version`` — local reruns reuse ``p18_monthly_YYYYMMDD_0``; INSERT would 23505.
-        supabase.table("threshold_versions").upsert(thr_row, on_conflict="version").execute()
-        print(f"[P18.5 monthly] upserted active threshold_versions.version={ver_label!r}", flush=True)
-
         movie_rows = _fetch_all_movie_rows(supabase, page_size=int(args.page_size))
         db_by_id: dict[int, dict[str, Any]] = {int(r["id"]): dict(r) for r in movie_rows}
         pending_rows = _fetch_all_pending_rows(supabase, page_size=int(args.page_size))
@@ -847,6 +795,22 @@ def main(argv: list[str] | None = None) -> int:
                 part = merged_pending[i : i + chunk]
                 supabase.table("movies_pending").delete().in_("id", part).execute()
                 print(f"[P18.5 monthly] cleared pending [{i}, {i + len(part)})", flush=True)
+
+        # Keep the previous threshold through all reads, anchor checks and movie writes.
+        thr_row = {
+            "version": ver_label,
+            "quantile": float(QUANTILE),
+            "alpha": float(ALPHA),
+            "rolling_window": int(ROLLING_WINDOW),
+            "abs_min": float(ABS_MIN),
+            "thresholds_json": thr_map,
+            "is_active": True,
+            "computed_at": utc_now.isoformat(),
+        }
+        _deactivate_all_thresholds(supabase)
+        # PK is ``version`` — local reruns reuse ``p18_monthly_YYYYMMDD_0``; INSERT would 23505.
+        supabase.table("threshold_versions").upsert(thr_row, on_conflict="version").execute()
+        print(f"[P18.5 monthly] upserted active threshold_versions.version={ver_label!r}", flush=True)
 
         if not args.skip_export:
             seq = run_num

@@ -1,4 +1,4 @@
-"""Shared PostgREST retry helpers for P18.4 cron scripts (statement timeout 57014)."""
+"""Shared PostgREST retry helpers for release cron scripts (statement timeout 57014)."""
 from __future__ import annotations
 
 import os
@@ -41,3 +41,34 @@ def supabase_execute_with_retry(call: Callable[[], T], *, label: str, log_prefix
             )
             time.sleep(delay)
     raise AssertionError(f"{label}: retry loop exhausted") from last
+
+
+def fetch_by_id(
+    client: Any, table: str, *, page_size: int, columns: str = "*", key: str = "id",
+    after: int | None = None, count: int | None = None,
+) -> list[dict[str, Any]]:
+    """Scan immutable primary keys. A short page may reflect a server-side cap."""
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    rows: list[dict[str, Any]] = []
+    while count is None or len(rows) < count:
+        limit = page_size if count is None else min(page_size, count - len(rows))
+
+        def read_page() -> Any:
+            query = client.table(table).select(columns)
+            if after is not None:
+                query = query.gt(key, after)
+            return query.order(key, desc=False).limit(limit).execute()
+
+        page = supabase_execute_with_retry(read_page, label=f"{table} after {after} limit {limit}").data
+        if not page:
+            if count is not None:
+                raise ValueError(f"{table}: expected {count} rows, got {len(rows)}")
+            break
+        for row in page:
+            current = int(row[key])
+            if after is not None and current <= after:
+                raise ValueError(f"{table}: expected strictly increasing {key}")
+            after = current
+        rows.extend(page)
+    return rows

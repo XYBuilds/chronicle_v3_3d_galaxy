@@ -33,6 +33,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Check the Kaggle download CLI in isolation
+        env:
+          KAGGLE_USERNAME: smoke
+          KAGGLE_KEY: smoke
+        run: |
+          python -m venv "$RUNNER_TEMP/kaggle"
+          "$RUNNER_TEMP/kaggle/bin/python" -m pip install -r requirements.kaggle.txt
+          "$RUNNER_TEMP/kaggle/bin/python" -m kaggle.cli datasets download --help
       - run: python -m pip install pytest httpx boto3 python-dotenv pyyaml numpy pandas postgrest
       - run: >-
           python -m pytest scripts/tests/test_current_documentation_authority.py

@@ -1,0 +1,3 @@
+kaggle>=1.6,<2
+# Kaggle 1.8.4 imports six at startup but doesn't declare it. dateutil 4 no longer pulls it in.
+six>=1.17,<2
